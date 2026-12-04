@@ -1,0 +1,27 @@
+# GPU training / eval-server stack (NVIDIA). Install order matters.
+#
+#   1. torch family first, from the cu126 index (driver-capped CUDA 12.6):
+#        pip install torch==2.10.0+cu126 torchvision==0.25.0+cu126 torchaudio==2.10.0+cu126 \
+#            --index-url https://download.pytorch.org/whl/cu126
+#   2. rllm (not on PyPI — path install from a git checkout of rllm main):
+#        git clone https://github.com/rllm-org/rllm.git
+#        cd rllm && pip install -e ./rllm-model-gateway && pip install -e .[verl]
+#      rllm main requests vllm==0.22.1 / transformers>=5.5.3, but verl 0.8.0's
+#      async rollout is version-gated and still accepts vLLM 0.17.0 +
+#      transformers 4.x — the combination used in this work. Pin explicitly:
+#        pip install vllm==0.17.0 "transformers>=4.55,<5"
+#   3. flash-attn built for your card:
+#        FLASH_ATTN_CUDA_ARCHS=80 pip install flash-attn==2.8.3 --no-build-isolation
+#   4. this repo's runtime deps:
+#        pip install -r requirements/base.txt
+#
+# Exact versions move fast; prefer a `pip freeze` of a known-good machine over
+# guessing from this file.
+torch==2.10.0+cu126
+vllm==0.17.0
+verl==0.8.0
+flash-attn==2.8.3
+transformers>=4.55,<5
+ray[default]
+accelerate
+swanlab

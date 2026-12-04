@@ -1,0 +1,91 @@
+# SFT config for the memory-managing agent, target: Qwen3-4B-Instruct-2507.
+#
+# We drive verl's NATIVE engine SFTTrainer directly (uni_mem/sft/train_sft.py),
+# inheriting verl's `sft_trainer_engine` config. We do NOT go through rllm's
+# `agent_sft_trainer`: on rllm-main it is AgentSFTTrainer(spec: SFTSpec,
+# backend="tinker") and rejects `config=` outright (A800 probe, 2026-07-31; the
+# legacy stack's reason was different — an older verl SFT API — but the conclusion
+# is the same). A thin SFTTrainer subclass swaps in rllm's RLLMSFTDataset
+# (cumulative masking) via data.rllm below.
+#
+# Launch:
+#   EVALS_PER_EPOCH=1 SWANLAB_MODE=local SWANLAB_LOG_DIR=outputs/sft/swanlog \
+#   bash uni_mem/sft/train_sft.sh \
+#       data.train_files=outputs/sft/sft_r02_train.parquet \
+#       data.val_files=outputs/sft/sft_r02_val.parquet \
+#       model.path=/path/to/Qwen3-4B-Instruct-2507 \
+#       trainer.experiment_name=sft-4b-v2_2-$(date +%Y%m%d-%H%M)
+
+hydra:
+  searchpath:
+    - pkg://rllm.trainer.config
+    - pkg://verl.trainer.config
+
+defaults:
+  - sft_trainer_engine        # verl engine SFT schema (model@hf_model, engine@fsdp, optim@fsdp).
+                              #   Confirmed present on verl 0.8.0; the older `sft_trainer`
+                              #   group is GONE there, so this is the only option.
+  - _self_
+
+# model group is verl's HFModelConfig (strict dataclass): key is `path`, NOT
+# `partial_pretrain`. Only override what we need; the rest keep engine defaults
+# (enable_gradient_checkpointing=True, use_remove_padding=True, ...).
+model:
+  path: ???                          # CLI: model.path=/path/to/Qwen3-4B-Instruct-2507
+  trust_remote_code: true
+
+data:
+  train_files: ???                   # CLI: data.train_files=outputs/sft/sft_r02_train.parquet
+  val_files: ???                     # CLI: data.val_files=outputs/sft/sft_r02_val.parquet (held-out 5%)
+  train_batch_size: 8                # GLOBAL batch size (engine semantics)
+  micro_batch_size_per_gpu: 1
+  use_dynamic_bsz: false             # honor micro_batch_size_per_gpu; our event windows vary a lot in length
+  max_length: 16336                  # covers the token audit's max (query events ~12.8k tokens); no row truncates.
+                                     #   pad_mode=no_padding means peak memory tracks the ACTUAL longest row,
+                                     #   not max_length, so headroom here is free. Re-audit if data changes.
+  truncation: right                  # engine default is `error` (would crash on any over-length row)
+  messages_key: messages
+  # rllm's RLLMSFTDataset (injected by RLLMEngineSFTTrainer) reads
+  # data.rllm.tokenize_and_mask_method — cumulative = per-message ChatTemplateParser
+  # render + assistant-only loss mask (consistent with RL/inference rendering).
+  rllm:
+    tokenize_and_mask_method: cumulative
+
+# optim group is verl's FSDPOptimizerConfig: warmup key is `lr_warmup_steps_ratio`.
+optim:
+  lr: 1.0e-5                          # SFT on a small clean teacher set; steadier than 2e-5.
+                                     #   NOTE decimal form (1.0e-5): bare `1e-5` parses as a STRING in YAML,
+                                     #   which the FSDPOptimizerConfig(lr: float) dataclass would reject.
+  lr_warmup_steps_ratio: 0.1
+
+# engine group is verl's FSDPEngineConfig; ulysses SP lives here (not top-level).
+engine:
+  ulysses_sequence_parallel_size: 1
+  model_dtype: bf16                   # CRITICAL: engine default fp32 loads the model in fp32, which DISABLES
+                                     #   Flash Attention 2 (it needs fp16/bf16) → eager attention materializes
+                                     #   the full (heads, seq, seq) score matrix (~21GB at seq=12.8k) → OOM.
+                                     #   bf16 restores Flash Attention (O(seq) memory) and halves activations.
+                                     #   Standard for 4B SFT; `dtype: bfloat16` (compute) already bf16.
+
+trainer:
+  total_epochs: 3
+  save_freq: 500                      # OVERRIDDEN at launch by train_sft._apply_dynamic_save_freq
+                                      #   from EVALS_PER_EPOCH × train parquet row count. This literal
+                                      #   only applies if the row count can't be read.
+  test_freq: 500                      # set equal to save_freq by the same hook so val-loss lands at each
+                                      #   checkpoint. val_files is a held-out 5% (split_train_val.py) — a
+                                      #   trend/over-fit monitor; real selection is the conv-30 J-score
+                                      #   sweep (sweep_jscore.sh), run after training.
+  project_name: unimem_sft
+  experiment_name: ???                # CLI: trainer.experiment_name=sft-4b-v2_2-YYYYMMDD-HHMM
+  default_local_dir: outputs/sft/${trainer.experiment_name}
+  logger: ['console', 'swanlab']      # swanlab offline via SWANLAB_MODE=local (set in train_sft.sh)
+  # For the J-score sweep: verl's FSDP checkpoint under global_step_N/actor is
+  # SHARDED and not directly servable by vLLM. sweep_jscore.sh runs verl.model_merger
+  # to produce global_step_N/actor/huggingface/ on demand — so we keep the default
+  # checkpoint.save_contents (no hf_model), no struct-unsafe key added here.
+
+# Top-level device counts (engine schema keeps these at root, not under trainer).
+# Match the torchrun launch; the smoke script overrides n_gpus_per_node=1.
+n_gpus_per_node: 8
+nnodes: 1

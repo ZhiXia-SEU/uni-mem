@@ -1,0 +1,55 @@
+{
+  "agentic_query_search_limit": 20,
+  "agentic_search_limit": 10,
+  "agentic_search_max_limit": 200,
+  "conv_truncate_tokens": null,
+  "env_class": "AgenticMemoryEnv",
+  "event_prompts": {
+    "ingest_off": "EVENT TYPE: ingest\nDEFAULT MEMORY_SEARCH LIMIT: {search_limit}\n\nNEW MESSAGES:\n{convo}\n\nManage long-term memory for future assistance. You may inspect existing\nmemories, create new memories, update a retrieved memory only when the current\nmessages explicitly correct or supersede the same event, preference, or\nrelationship, delete wrong memories, or skip writing.\n\nDecide whether these messages change long-term memory. Follow the system-level\nmemory write gate for any create, update, or delete. If there is no durable\nmemory work to do, call finish_event alone.\n\nWork through these messages topic by topic, iteratively:\n\n- Identify each distinct topic, entity, or event the messages mention. If none\n  calls for a write, call finish_event alone.\n- For each topic in turn, call memory_search with a focused query for THAT\n  topic and observe the result. Search topics separately rather than packing\n  unrelated topics into one query; each search spends your limited per-event\n  search budget, so make every query specific.\n- After observing a topic's retrieval evidence, decide that topic's writes:\n  create a new memory for each new fact, update a retrieved memory only when\n  the current messages explicitly correct or supersede the same event,\n  preference, or relationship it already describes, or skip the topic when the\n  retrieved memories already cover it. Several create_memory calls in one event\n  are expected when the messages carry several new facts.\n- After the last topic is handled, call finish_event alone.\n",
+    "ingest_tool": "EVENT TYPE: ingest\nDEFAULT MEMORY_SEARCH LIMIT: {search_limit}\n\nNEW MESSAGES:\n{convo}\n\nIf a message here uses a pronoun or refers to something not stated in these\nmessages, call read_recent_dialogue to see earlier turns from this session as\nread-only context before deciding what to store. Do not store those earlier\nturns again; they were already processed.\n\nManage long-term memory for future assistance. You may inspect existing\nmemories, create new memories, update a retrieved memory only when the current\nmessages explicitly correct or supersede the same event, preference, or\nrelationship, delete wrong memories, or skip writing.\n\nDecide whether these messages change long-term memory. Follow the system-level\nmemory write gate for any create, update, or delete. If there is no durable\nmemory work to do, call finish_event alone.\n\nWork through these messages topic by topic, iteratively:\n\n- Identify each distinct topic, entity, or event the messages mention. If none\n  calls for a write, call finish_event alone.\n- For each topic in turn, call memory_search with a focused query for THAT\n  topic and observe the result. Search topics separately rather than packing\n  unrelated topics into one query; each search spends your limited per-event\n  search budget, so make every query specific.\n- After observing a topic's retrieval evidence, decide that topic's writes:\n  create a new memory for each new fact, update a retrieved memory only when\n  the current messages explicitly correct or supersede the same event,\n  preference, or relationship it already describes, or skip the topic when the\n  retrieved memories already cover it. Several create_memory calls in one event\n  are expected when the messages carry several new facts.\n- After the last topic is handled, call finish_event alone.\n",
+    "ingest_window": "EVENT TYPE: ingest\nDEFAULT MEMORY_SEARCH LIMIT: {search_limit}\n\nRECENT DIALOGUE (already processed earlier in this session; read-only context to\nresolve references — do not store it again):\n{recent}\n\nNEW MESSAGES:\n{convo}\n\nManage long-term memory for future assistance. You may inspect existing\nmemories, create new memories, update a retrieved memory only when the current\nmessages explicitly correct or supersede the same event, preference, or\nrelationship, delete wrong memories, or skip writing.\n\nDecide whether these messages change long-term memory. Follow the system-level\nmemory write gate for any create, update, or delete. If there is no durable\nmemory work to do, call finish_event alone.\n\nWork through these messages topic by topic, iteratively:\n\n- Identify each distinct topic, entity, or event the messages mention. If none\n  calls for a write, call finish_event alone.\n- For each topic in turn, call memory_search with a focused query for THAT\n  topic and observe the result. Search topics separately rather than packing\n  unrelated topics into one query; each search spends your limited per-event\n  search budget, so make every query specific.\n- After observing a topic's retrieval evidence, decide that topic's writes:\n  create a new memory for each new fact, update a retrieved memory only when\n  the current messages explicitly correct or supersede the same event,\n  preference, or relationship it already describes, or skip the topic when the\n  retrieved memories already cover it. Several create_memory calls in one event\n  are expected when the messages carry several new facts.\n- After the last topic is handled, call finish_event alone.\n",
+    "query": "EVENT TYPE: query\nREFERENCE DATE: {reference_date}\nDEFAULT MEMORY_SEARCH LIMIT: {search_limit}\n\nUSER QUERY:\n{question}\n\nUse memory tools as needed to answer the current question from remembered\nevidence. In self-answer mode, submit the final answer with answer_query when it\nis ready. If answer_query is not available, retrieve useful evidence and call\nfinish_event alone to hand the event to the external answerer. After the current\nevent is fully handled, call finish_event alone.\n\nSearch iteratively rather than in one broad sweep. Start with a focused query\nfor the main entity or fact; if the results do not contain the answer, reword\nor refine the query — other names, related entities, the underlying event —\ninstead of repeating the same search. For multi-hop questions, resolve each hop\nwith its own focused search: first retrieve the linking fact, then search for\nwhat it points to. For list or multi-entity questions, search each relevant\nperson, entity, or topic separately, and do not claim there are no other items\nunless memory evidence supports that exclusion. Each search spends your limited\nper-event search budget; raise the limit above the default only when a single\nbroad sweep is genuinely needed.\n"
+  },
+  "exclude_categories": [
+    5
+  ],
+  "external_answerer": "__answerer__:None",
+  "ingestion_chunk_size": 2,
+  "max_consecutive_duplicate_search": 3,
+  "max_consecutive_invalid_actions": 3,
+  "max_event_output_tokens": 0,
+  "max_event_steps": 24,
+  "max_searches_per_event": 5,
+  "max_steps": 50,
+  "memory_id_alias": true,
+  "qa_sample_size": 8,
+  "recent_dialogue_k": 10,
+  "recent_dialogue_mode": "window",
+  "reward_fn": {
+    "__callable__": "memory_reward_fn",
+    "keywords": {
+      "bonus_weight": 0.05,
+      "exclude_categories": [
+        5
+      ],
+      "max_pred_len": 200,
+      "skip_penalty_weight": 0.0,
+      "write_bonus_weight": 0.0
+    },
+    "partial": true
+  },
+  "search_limit_mode": "cap_only",
+  "search_render": "compact",
+  "strict_agentic_protocol": true,
+  "tool_map": [
+    "memory_search",
+    "create_memory",
+    "update_memory",
+    "delete_memory",
+    "answer_query",
+    "finish_event",
+    "memory_get",
+    "memory_get_all",
+    "read_recent_dialogue"
+  ]
+}

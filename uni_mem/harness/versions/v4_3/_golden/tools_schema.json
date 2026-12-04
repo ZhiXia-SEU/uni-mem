@@ -1,0 +1,124 @@
+[
+  {
+    "function": {
+      "description": "Search long-term memory with a short semantic query. During ingest, call this before create/update/delete so you can compare candidate facts with existing memories. During query events, call this before answering or handing off evidence.",
+      "name": "memory_search",
+      "parameters": {
+        "properties": {
+          "limit": {
+            "default": 10,
+            "description": "Max number of results to return.",
+            "type": "integer"
+          },
+          "query": {
+            "description": "Short semantic search query.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Create one focused, self-contained memory in long-term memory: a single event, preference, decision, or relationship, preserving proper nouns, dates, and quantities verbatim. Prefer creating a new memory for each new fact the conversation states — do not skip one because it seems minor, and do not fold it into an existing memory. During agentic ingest, use this only after you have already observed memory_search or memory_get results for the related entity/topic. Use update_memory only when the current messages explicitly correct or supersede the same event, preference, or relationship described by a retrieved memory, making its stored claim wrong or stale.",
+      "name": "create_memory",
+      "parameters": {
+        "properties": {
+          "content": {
+            "description": "A focused, self-contained memory. Start with the speaker's actual name, avoid pronouns, use absolute dates anchored to the Observation Date (resolve relative weekdays to their absolute date), and keep proper nouns/quantities/qualifiers verbatim. One focused unit — a single event, preference, decision, or relationship — not multiple unrelated facts.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "content"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Overwrite an existing memory by id while preserving that id. Use this when the current messages explicitly correct or supersede the same event, preference, or relationship described by a retrieved memory, making its stored claim wrong or stale and requiring in-place correction. Do not use it to append new detail or a compatible new fact — create a separate memory with create_memory for anything new, including a different event, date, or topic.",
+      "name": "update_memory",
+      "parameters": {
+        "properties": {
+          "content": {
+            "description": "Replacement focused, self-contained memory that corrects the SAME single event, preference, or relationship the memory being overwritten already describes. Use this only for an explicit correction or supersession from the current messages; do not append compatible details or unrelated facts. Start with the speaker's actual name, absolute dates, and keep proper nouns/quantities verbatim.",
+            "type": "string"
+          },
+          "memory_id": {
+            "description": "Id of the memory to overwrite.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "memory_id",
+          "content"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Delete an existing memory by id. Use this after observing search/get results when a memory is wrong and no replacement is needed.",
+      "name": "delete_memory",
+      "parameters": {
+        "properties": {
+          "memory_id": {
+            "description": "Id of the memory to delete.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "memory_id"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Submit the final answer for the current query after observing relevant memory_search or memory_get results.",
+      "name": "answer_query",
+      "parameters": {
+        "properties": {
+          "answer": {
+            "description": "Final answer text.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "answer"
+        ],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  },
+  {
+    "function": {
+      "description": "Finish the current external event after all useful memory work is done. For ingest events this may mean no durable memory was needed. For query events, use this only after enough evidence has been retrieved and the answer has been submitted or handed off. In agentic mode, call this as the only tool call in the assistant response; do not bundle it with search, write, get, or answer tools.",
+      "name": "finish_event",
+      "parameters": {
+        "properties": {
+          "summary": {
+            "description": "Optional short note about what was handled.",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "type": "function"
+  }
+]

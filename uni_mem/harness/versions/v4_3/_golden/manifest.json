@@ -1,0 +1,24 @@
+{
+  "bake_params": {
+    "include_answer_query": true,
+    "max_consecutive_duplicate_search": 3,
+    "max_consecutive_invalid_actions": 3,
+    "max_event_output_tokens": 0,
+    "max_event_steps": 24,
+    "max_searches_per_event": 5,
+    "mode": "rl",
+    "reward_defaults": {
+      "bonus_weight": 0.05,
+      "exclude_categories": [
+        5
+      ],
+      "max_pred_len": 200,
+      "skip_penalty_weight": 0.0,
+      "write_bonus_weight": 0.0
+    },
+    "reward_overrides": {},
+    "strict_agentic_protocol": true
+  },
+  "spec_hash": "3198fc1a10eb4cee",
+  "version": "v4_3"
+}

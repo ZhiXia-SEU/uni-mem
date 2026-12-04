@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Data (downloaded manually, never committed)
+raw_data/*
+!raw_data/.gitkeep
+!raw_data/README.md
+
+# Run artefacts
+outputs/
+reports/
+artifacts/
+*.parquet
+*.pt
+*.bin
+*.safetensors
+checkpoints/
+swanlog/
+*.log
+
+# Local env / secrets
+.env
+.env.*
+!.env.example

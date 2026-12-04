@@ -1,0 +1,19 @@
+# Mem0 config for the LoCoMo baseline eval — local file-backed Qdrant (no docker).
+#
+# api_key / openai_base_url are injected from EMBEDDING_API_KEY / EMBEDDING_BASE_URL
+# by uni_mem/utils/mem0_config.py at load time.
+#
+# Qdrant `path:` opens a LOCAL file-backed store at that directory. Safe for a
+# single-process baseline loop. Do NOT share this path across concurrent
+# processes — Qdrant holds a file lock and the second process will crash.
+embedder:
+  provider: openai
+  config:
+    model: qwen3-embedding-0.6b
+
+vector_store:
+  provider: qdrant
+  config:
+    collection_name: unimem_baseline
+    path: /tmp/qdrant_baseline
+    embedding_model_dims: 1024

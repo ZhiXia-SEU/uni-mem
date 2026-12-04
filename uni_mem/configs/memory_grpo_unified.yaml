@@ -1,0 +1,422 @@
+# GRPO config for the memory agent on the UNIFIED rllm-main path (+ verl 0.8.0).
+#
+# Replaces the old configs/memory_grpo_trainer.yaml (legacy AgentWorkflowPPOTrainer
+# path). Entry: uni_mem/entry/train_memory_agent.py. Launch via
+# uni_mem/scripts/lib_grpo_next.sh (assembles model.path / experiment_name / endpoints).
+#
+# ============================ R-1 (blocker) ============================
+# sync_config mirrors ~31 shared keys between rllm.* and verl-native paths with
+# precedence: rllm-CLI > verl-CLI > rllm-yaml(non-None) > verl-yaml
+# (rllm/trainer/verl/utils.py:22-55,60-75). rllm's base.yaml gives EVERY shared
+# key a non-None default (max_prompt_length: 2048!, rollout.train/val.temperature:
+# 1.0, max_response_length: 30720, n: 8, train_batch_size: 64). So a value written
+# on the verl-native side (actor_rollout_ref.rollout.temperature=...) is SILENTLY
+# OVERWRITTEN by the rllm-yaml default at runtime. RULE: every _SHARED_KEYS key is
+# set ONLY under rllm.* here. Non-shared verl-native knobs (fsdp, gpu_mem_util,
+# clip_ratio_high via eps_clip_high, loss_agg_mode via loss_fn) are set through
+# their rllm.* mirror where one exists, else natively.
+# Gate G2: scripts/g2_sync_config_check.py asserts the resolved values offline.
+#
+# ======================= What DROPPED vs the old yaml =======================
+# * stepwise_advantage.* / pack_events / credit.<strategy knobs> /
+#   RL4MEM_EVENT_CREDIT — legacy Step-mode + monkeypatch machinery; the unified
+#   transform breaks rows by token-prefix continuity natively (message-level
+#   workflow). The ONE sanctioned credit yaml knob on this stack is
+#   rllm.credit.commit_mode below (M11: episode | per_event commit tier); per-row
+#   strategies remain a backend concern (backend_ext Seam 2b, E3).
+# * use_dynamic_bsz + log_prob_use_dynamic_bsz pin — verl 0.8.0 asserts the two are
+#   equal (engine_workers.py:557); the old "actor dynamic + log_prob fixed" split is
+#   an ILLEGAL config now. 2026-07-25 起 actor.use_dynamic_bsz=true 为默认(对齐实跑,
+#   log_prob 侧经 oc.select 自动跟随,勿单独钉);micro=1 的固定路径 pin 保留作回退
+#   (dynamic 下被忽略;关 dynamic 时它是唯一恒安全值,B2)。
+# * filter_token_mismatch — dead knob on this path.
+# * generated snapshot inheritance — the unified entry composes rllm/base + rllm/backend/verl (see defaults note below);
+#   regenerate on-box (uni_mem/scripts/dump_unified_snapshot.py) if a struct key is missing.
+
+defaults:
+  # Inlined from rllm.trainer.config/unified.yaml (rllm/base + rllm/backend/verl).
+  # We can NOT include `- unified` itself: that file carries its own
+  # `hydra.searchpath` block, and Hydra rejects searchpath overrides from any
+  # non-primary config ("Overriding hydra.searchpath is only supported from the
+  # primary config" — first hit composing on the A800, 2026-07-18). Its only
+  # other content is a hydra.run.dir identical to Hydra's default, so inlining
+  # the two defaults entries below is a lossless replacement; our searchpath
+  # (declared here, in the PRIMARY config, which is legal) resolves them.
+  - rllm: base
+  - rllm/backend: verl
+  - _self_
+
+hydra:
+  searchpath:
+    - pkg://rllm.trainer.config
+    - pkg://verl.trainer.config
+
+# =========================================================================
+# rllm.* — the source of truth for all shared keys (R-1) + our custom blocks.
+# =========================================================================
+rllm:
+  # ---- data (shared keys: set here, NOT under top-level data:) ----
+  data:
+    train_batch_size: 4          # 4 unique prompts × n=8 = 32 sequences per step
+    val_batch_size: 8
+    max_prompt_length: 28000     # 必须 < rollout.max_model_len(30000)并留生成余量:
+                                 # 这是 rllm 侧优雅护栏(超限→MAX_PROMPT_LENGTH_EXCEEDED
+                                 # →mask),设得比引擎硬顶还高会让 prompt 直接撞 vLLM
+                                 # "no room to generate" ValueError(2026-07-25 实锤)。
+                                 # 与 eval --max-prompt-length 28000 同口径。
+    max_response_length: 8192    # accumulates over a long episode
+
+  # ---- rollout sampling (shared keys) ----
+  rollout:
+    n: 8                         # GRPO group size
+    # val 每 task 重复 rollout 次数(verl_backend batch.repeat)→ val 指标是
+    # n_val 次的平均:pass@1 与 episode.metrics 都按全部 episode 求 np.mean
+    # (unified_trainer._validate_async)。T=0 下重复间的差异全部来自 vLLM
+    # 并发 batching 的数值非确定性 + agentic 分叉放大——取平均正是为了压这
+    # 个方差(2026-07-22,val0 跨 run 不可比问题)。改这里要同步
+    # g2_sync_config_check.EXPECTED["actor_rollout_ref.rollout.val_kwargs.n"]。
+    n_val: 4
+    train:
+      temperature: 0.7          # GRPO exploration
+      top_p: 1.0
+    val:
+      # R-1 trap: the verl backend forces val_kwargs.do_sample=true (backend/verl.yaml:22)
+      # → new default validation SAMPLES. Force greedy to match run_eval's protocol
+      # and keep the val curve comparable to checkpoint eval. VerlEngine forces
+      # temperature=0 when do_sample resolves false; setting T=0 here is the rllm-side
+      # lever (sync_config mirrors rollout.val.temperature → val_kwargs.temperature).
+      temperature: 0.0
+      top_p: 1.0
+
+  # ---- algorithm (shared keys) ----
+  algorithm:
+    adv_estimator: grpo
+    norm_adv_by_std_in_grpo: true
+    loss_agg_mode: seq-mean-token-sum   # → actor.loss_agg_mode (utils.py:30)
+    eps_clip_high: 0.28                 # asymmetric upper clip → actor.clip_ratio_high (utils.py:33)
+    kl_beta: 0.0                        # KL-in-loss off (→ use_kl_loss=false derived)
+    # R-8: the verl backend runs with calculate_log_probs=true + use_rollout_log_probs=true
+    # (backend/verl.yaml) and rollout_correction pinned. Keep TIS/bypass OFF for the
+    # first run (explicit, not implicit): bypass_mode=false is already forced by the
+    # backend; tis_mode=null disables importance sampling. Revisit only deliberately.
+    rollout_correction:
+      bypass_mode: false
+      tis_mode: null
+      tis_cap: 2.0
+
+  # ---- trainer (shared keys) ----
+  trainer:
+    total_epochs: 3
+    save_freq: 50
+    test_freq: 50
+    val_before_train: true
+    project_name: unimem_grpo_unified
+    experiment_name: ???                # CLI: rllm.trainer.experiment_name=run-YYYYMMDD-HHMM
+    logger: [console, swanlab]
+
+  # ---- best-checkpoint selection (OUR namespace, not rllm.trainer.*) ----
+  # save_freq fires on a fixed step cadence; test_freq validates far more often,
+  # so the step where the policy actually peaked is usually not on disk. This
+  # adds a second, metric-driven save trigger: every time a VALIDATION produces a
+  # new best val/{data_source}/avg_A_strict, the current weights are written to
+  # <trainer.default_local_dir>/best/, replacing the previous one.
+  #
+  # Deliberately NOT under rllm.trainer.*: that block is mirrored into
+  # verl-native paths by rllm's sync_config against a _SHARED_KEYS whitelist, and
+  # unknown keys there are needless risk. Same reasoning as rllm.phased.*.
+  #
+  # Step 0 (val_before_train) is recorded as the bar to beat but NOT saved — it
+  # scores the base model, whose weights are already on disk.
+  checkpoint:
+    save_best: true              # 0/false disables; the wrapper then isn't applied at all
+    save_best_metric: avg_A_strict
+    # WHERE the best checkpoint goes. Empty = <trainer.default_local_dir>/best.
+    # Set it to any path (absolute welcome) to park the best on another disk —
+    # e.g. rllm.checkpoint.save_best_dir=/cache/ckpt/myrun_best, or the
+    # SAVE_BEST_DIR env var in lib_grpo_next.sh. The dir is replaced wholesale on
+    # every new best, so point it at a dedicated path, not a shared one.
+    save_best_dir: ""
+
+  # ---- workflow engine (R-5, R-7) ----
+  workflow:
+    use_workflow: true
+    # rllm's base.yaml ships a NON-empty workflow_args template (agent_cls/env_cls/
+    # timeout/gamma, base.yaml:28-34) that is dead on our path — construction args
+    # come from build_harness via AgentTrainer(workflow_args=...). Null it out so
+    # the entry's guard_no_yaml_workflow_args only fires on values WE set (the
+    # guard tripped on the upstream default at first on-box launch, 2026-07-19).
+    workflow_args: null
+    # R-5: raise_on_error MUST be false — default true kills the whole run after one
+    # episode fails 3 retries. Judge/answerer HTTP retries live in their own clients
+    # (don't become episode ERROR). With false, an ERROR episode is dropped, not fatal.
+    raise_on_error: false
+    retry_limit: 3
+    # R-7: default 256 = 256 concurrent mem0/qdrant/judge/embedding clients on one
+    # num_cpus=1 driver actor. Dial to the real concurrency the endpoints sustain;
+    # start conservative and raise on-box after the QPS probe (P5 item 7).
+    n_parallel_tasks: 32
+
+  # ---- compact filtering (R-5): explicit decision so ERROR episodes don't pollute
+  # GRPO with reward=0. Mask ERROR/timeout/overlength/max-turns; keep env_done. The
+  # workflow's termination_reason then gates whether an episode trains. ----
+  compact_filtering:
+    enable: true
+    mask_error: true
+    mask_timeout: true
+    mask_max_prompt_length_exceeded: true
+    mask_max_response_length_exceeded: true
+    mask_max_turns_exceeded: true
+    mask_env_done: false
+    mask_unknown: false
+
+  # ---- rejection sampling (R-5): OFF. F1/judge rewards are ~always positive, so a
+  # solve-all group would be dropped by the uniform-group filter, starving training. ----
+  rejection_sample:
+    enable: false
+
+  # ---- Qwen3 thinking injection (per-model; false = no injection, matches eval) ----
+  disable_thinking: false
+  accumulate_reasoning: false
+
+  # ---- mask truncated samples: keep ON (long-episode truncation ~ derailed traj) ----
+  mask_truncated_samples: true
+
+  # =======================================================================
+  # Custom blocks read by uni_mem/entry/train_memory_agent.py.
+  # (Hydra accepts arbitrary keys under rllm.*; rllm itself ignores these.)
+  # NOTE: workflow_args MUST NOT be set here — the entry's guard raises if it is
+  # (the workflow's construction args come from build_harness in Python, R-1/P1c).
+  # =======================================================================
+  env:
+    name: agentic_memory_env
+    harness_version: v2_2                 # RL anchor (frozen-for-RL); spec_hash hard-checked
+    max_event_output_tokens: -1           # three-state; -1 = derive from max_prompt_length
+    env_args:
+      max_steps: 30000
+      qa_sample_size: 50
+      qa_sample_seed: 42
+      max_event_steps: 24
+      agentic_search_limit: 10
+      agentic_query_search_limit: 20
+      agentic_search_max_limit: 200
+      search_limit_mode: cap_only
+      max_searches_per_event: 5
+      strict_agentic_protocol: true
+      memory_id_alias: true
+      ingestion_chunk_size: 2
+      recent_dialogue_mode: window
+      recent_dialogue_k: 10
+      exclude_categories: [5]
+      # external_answerer / reward_judge / w_probe / event_prompts MUST NOT live here
+      # (they're live Python instances build_harness injects; a yaml value would be a
+      # DictConfig). Config them under the sibling rllm.* keys below.
+
+  external_answerer:
+    enabled: true
+    model: gpt-4o-mini          # lib_grpo_next overrides to the local qwen endpoint
+    base_url: null
+    api_key: null
+    temperature: 0.0
+    max_tokens: 256
+
+  reward_judge:
+    enabled: true
+    model: gpt-4o-mini
+    base_url: null
+    api_key: null
+    temperature: 0.0            # MUST be 0.0 (RewardJudge.__init__ raises otherwise)
+    mode: with_evidence
+
+  # Strict-W write-fidelity probe (Phase D / B3). When enabled, the query event
+  # probes the LIVE store at finish for W(q) and ships it down the per_qa_*
+  # channel (carried-but-unused until Phase E). MUST NOT live under env_args
+  # (live Python instance). scheme is the G2 承重墙 choice: "A" = high-k search
+  # probe (cheap; a probe-recall miss is a W=0 false negative — measure offline),
+  # "B" = full get_all + checker (W independent of retrieval, O(store) LLM calls).
+  # Default OFF: per_qa_W stays None-filled, training unchanged.
+  w_checker:
+    enabled: false
+    model: gpt-4o-mini          # freeze checker; point at a strong T=0 endpoint
+    base_url: null              # null → OPENAI_BASE_URL
+    api_key: null               # null → OPENAI_API_KEY
+    temperature: 0.0            # MUST be 0.0 (WChecker.__init__ raises otherwise)
+    max_retries: 10
+    backoff_initial: 1.0
+    backoff_max: 30.0
+    timeout: 60.0
+    max_tokens: 512
+    mode: with_evidence
+    scheme: A                   # "A" 高 k 近似(默认) | "B" 全库+checker;落地前定死并离线量假阴性率
+    search_k: 100               # scheme A 探针检索 k(≫训练检索 k);scheme B 忽略
+    max_candidates: null        # 每次探针最多判几条(防 scheme B 库过大);null=不设上限
+
+  mem0:
+    use_mock: false
+    config_path: configs/mem0.yaml
+    overrides: {}
+
+  # M11 (E3 credit tier): how the workflow commits an episode for training.
+  # "episode"   → one trajectory named "episode" (broadcast tier; E0-E2 default).
+  # "per_event" → one NAMED trajectory per env event ("i0"/"q3") carrying that
+  #   event's reward (query=per_qa_f1, ingest=episode placeholder). task_id:name
+  #   grouping then forms per-event GRPO groups across siblings — no hook change,
+  #   and the H8 group-size gate validates per event automatically.
+  # "per_event_judge" → E3 attribution tier: query=per_qa_A (judge verdict;
+  #   unmeasured → not committed, except the terminal event which falls back to
+  #   the episode reward), ingest=Σ per_qa_A over the QAs whose evidence chunks
+  #   own it (None excluded; no routed QA → 0.0, left for the drop tier below).
+  #   Requires reward.use_judge_outcome=true — entry raises otherwise.
+  credit:
+    commit_mode: episode
+    # E3 drop tier (meant for per_event*): delete zero-signal GRPO groups
+    # (reward-constant across siblings, or size<2 → upstream GRPO would hand a
+    # baseline-free raw-reward advantage) BEFORE the DataProto is built — saves
+    # old_log_prob/ref/actor forwards and keeps those tokens out of the
+    # token-mean loss denominator. Training batches only (val stays complete).
+    # ⚠ switching this changes the effective gradient scale (denominator
+    # shrinks by the dropped token share) — don't reuse a no-drop arm's lr by
+    # feel, watch grad_norm.
+    drop_no_signal_groups: false
+    # Answer-wrong localization (OFF by default). When ON (requires
+    # commit_mode=per_event_judge + use_judge_outcome=true), a wrongly-answered QA
+    # is re-answered over the memories whose chunk_lineage intersects its gold
+    # evidence chunks; a right re-answer credits the owning ingest chunk(s) +1.0
+    # (the write side was fine, the retrieval side missed it) instead of 0.0.
+    reanswer_localize: false
+    # Query-side re-answer gating (OFF by default; dual-stage evnext with
+    # reanswer_localize false). When ON, a wrongly-answered QA's query-event reward
+    # is gated off the re-answer verdict: re-answer 1 → query reward 0 (memory
+    # exists, retrieval missed → query loop learns); re-answer 0/None → query event
+    # masked (memory absent / unmeasured → query policy cannot learn it). Enabled by
+    # grpo_phased_evnext; single-stage uses reanswer_localize instead.
+    query_reanswer_gate: false
+    # Superseded-version recall (OFF by default). An update_memory OVERWRITES the
+    # memory text, and every evidence-indexed recall (the re-answer path AND
+    # grpo_phased_evnext's stage-A ingest scoring) only ever sees the CURRENT
+    # text — so a memory written correctly from a gold chunk and later clobbered
+    # scores as a write miss. When ON, update_memory keeps the version it
+    # overwrites on the memory's own payload metadata (invisible to the policy
+    # under the 'compact' renderer) and both recalls hand the answerer the current
+    # text AND those versions. Augments, never replaces: stale values reach the
+    # answerer too, so read avg_A_fixed on an on/off pair before trusting it.
+    reanswer_include_superseded: false
+    # How many overwritten versions to keep per memory (most recent first). Only
+    # read when reanswer_include_superseded is ON. Bounds qdrant payload growth
+    # and answerer context.
+    superseded_keep_n: 2
+
+  reward:
+    bonus_weight: 0.0           # format bonus zeroed (E1-3): group-constant, pure noise
+    max_pred_len: 200
+    write_bonus_weight: 0.0
+    write_cost_weight: 0.0
+    skip_penalty_weight: 0.0
+    # 方案 D 主线默认 true(outcome 锚 = graded avg_A_strict,与北极星同口径);
+    # lib_grpo_next 的 USE_JUDGE_OUTCOME(默认 true)仍会显式覆盖这里——两处默认
+    # 一致。跑 F1 对照臂时显式传 USE_JUDGE_OUTCOME=0。
+    use_judge_outcome: true
+
+# =========================================================================
+# verl-native, NON-shared knobs (safe to set here — sync_config doesn't touch them).
+# Model path is filled by the launcher. balance_batch=true makes updates/step
+# deterministic: r = train_batch_size // ppo_mini_batch_size (R-2, R-7).
+# =========================================================================
+actor_rollout_ref:
+  model:
+    path: ???                   # CLI: actor_rollout_ref.model.path=$BASE_MODEL
+    use_remove_padding: true    # required for ulysses SP (R-8)
+    enable_gradient_checkpointing: true
+  hybrid_engine: true
+  # ⚠ 惰性占位,当前**不生效**(2026-08-11 核实):verl 0.8.0 里只有 critic 的
+  # dataclass 有 nccl_timeout 字段(workers/config/critic.py:171),而我们
+  # critic.enable=false;actor/engine 侧建进程组走 workers/engine_workers.py:88
+  # initialize_global_process_group_ray(timeout_second=None) —— 硬编码 None、
+  # 落 torch 默认,这个值读都不读。留着是为了 verl 哪天接回来时不用改脚本。
+  # 真正管用的超时是 lib_grpo_next.sh 的 DIST_TIMEOUT(经 launcher 的 env 白名单
+  # 转发到 worker)。
+  nccl_timeout: 3600
+  actor:
+    optim:
+      lr: 1.0e-6
+    entropy_coeff: 0
+    # M8 (gap-audit / A2⑨): sharded FSDP checkpoints can't feed vLLM directly.
+    # 'hf_model' makes rank0 additionally dump a servable HF model under
+    # <ckpt>/huggingface/ (fsdp_checkpoint_manager.py:341-392) so the ckpt→eval
+    # smoke needs no separate model-merger step. load_contents pinned explicitly
+    # (hf_model in load_contents would be inert but muddies the resume semantics).
+    checkpoint:
+      save_contents: ['model', 'optimizer', 'extra', 'hf_model']
+      load_contents: ['model', 'optimizer', 'extra']
+    # R-2: updates/step = train_batch_size // ppo_mini_batch_size under balance_batch.
+    # Old PPO_MINI=32 > TRAIN_BATCH=8 was a deliberate off-policy lever on the legacy
+    # path; on the new law it gives max(1, 8//32)=1 update/step (no error). To land
+    # 5-15 updates keep ppo_mini_batch_size small (here 1 → 8 updates/step) or raise
+    # train_batch_size. The old formula is VOID on this stack.
+    ppo_mini_batch_size: 1
+    # Dynamic batching ON(2026-07-25,对齐实跑):变长 row 按 token 预算装箱,
+    # max_token_len = ppo_max_token_len_per_gpu × SP。单条 row 超预算会撞
+    # rearrange_micro_batches 的硬 assert——overlong guard(backend_ext)在
+    # 进打包前把超预算 episode 掩掉,lib_grpo_next 的 PPO_MAX_TOKEN_LEN 必须
+    # 与这里的 35000 保持一致(guard 预算从它派生)。log_prob 侧的
+    # use_dynamic_bsz / max_token_len 经 verl 的 oc.select 自动跟随 actor,
+    # 不要单独钉(verl 0.8 断言两侧相等)。
+    use_dynamic_bsz: true
+    ppo_max_token_len_per_gpu: 35000
+    # B2 遗留:micro=1 仅在 use_dynamic_bsz=false 的固定路径生效(dynamic 下
+    # 被忽略)。保留它让"关 dynamic 回退固定路径"仍可一键切换——fixed 路径
+    # hard-assert per-rank rows % micro == 0,agentic 行数(=events)逐 batch 变,
+    # micro=1 是唯一恒安全值(2026-07-19 上机实锤)。
+    ppo_micro_batch_size_per_gpu: 1
+    ulysses_sequence_parallel_size: 1          # SP=1(dynamic_bsz × SP>1 有 compute_log_prob 死锁前科)
+    fsdp_config:
+      param_offload: false
+      optimizer_offload: false
+      # bf16 weight-sync source (matches vLLM bf16 rollout); avoids the fp32 lm_head
+      # > update-weights bucket blowup. verl's model_dtype is also the optimizer
+      # master precision — at lr=1e-6 watch loss actually moves; fall back to fp32 +
+      # larger update_weights_bucket_megabytes if it stalls.
+      model_dtype: bfloat16
+  ref:
+    fsdp_config:
+      param_offload: false
+  rollout:
+    name: vllm
+    mode: async                 # rllm agent rollout requires async backend
+    load_format: auto
+    enforce_eager: false
+    gpu_memory_utilization: 0.85   # 配 free_cache_engine=true(更新期引擎睡眠让显存)
+    tensor_model_parallel_size: 1
+    # B2: fixed micro-batch for the old-log-prob recompute pass (dynamic off) —
+    # same assertion family as actor.ppo_micro_batch_size_per_gpu above.
+    # MUST be 1 on the agentic path: verl 0.8's new engine hard-asserts
+    # per-rank row count % micro == 0 with NO remainder handling
+    # (engine/utils.py:91, first hit on-box 2026-07-19 with the old-stack
+    # constant 32) — and our row count = event count varies per batch, so any
+    # fixed micro > 1 fails nondeterministically. Throughput for this
+    # forward-only pass comes from dynamic bsz once validated (Round-2 probe),
+    # not from raising this pin.
+    log_prob_micro_batch_size_per_gpu: 1
+    # R-9 更新(2026-07-25):free_cache_engine=true 为默认(双 wake cumem:143 根因
+    # 在 unified 路径结构性消失,sleep/wake native,verl_backend.py:422-423)——
+    # 更新期引擎睡眠让出 ~30G/GPU,支撑 gpu_memory_utilization=0.85。lib_grpo_next
+    # 的 FREE_CACHE_ENGINE(默认 true)会显式覆盖这里;回退传 FREE_CACHE_ENGINE=false
+    # 时注意同步调低 GPU_MEM_UTIL。
+    free_cache_engine: true
+
+critic:
+  enable: false                 # GRPO uses no critic
+
+trainer:
+  # R-2/R-7: deterministic updates/step + pad-row neutralization path.
+  balance_batch: true
+  critic_warmup: 0
+  # 加速器后端。**必须显式写**:verl 自家入口会调 auto_set_device 探测,但我们走的是
+  # rllm 的 TaskRunner,它不调 —— 值就地生效。设错不是报错,而是 Ray 向不存在的
+  # 资源类型申请 placement group → 永久挂起。
+  device: cuda
+  n_gpus_per_node: 8
+  nnodes: 1
+  default_local_dir: outputs/grpo_unified/${rllm.trainer.experiment_name}
+
+data:
+  return_multi_modal_inputs: false
