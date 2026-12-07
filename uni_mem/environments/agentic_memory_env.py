@@ -497,8 +497,8 @@ class AgenticMemoryEnv(MemoryEnv):
         self._event_output_tokens_est = 0
         self._event_search_count = 0
 
-    @staticmethod
-    def from_dict(info: dict) -> "AgenticMemoryEnv":
+    @classmethod
+    def from_dict(cls, info: dict) -> "AgenticMemoryEnv":
         info = dict(info)
         cfg = {
             "tool_map": info.pop("tool_map", None),
@@ -553,7 +553,7 @@ class AgenticMemoryEnv(MemoryEnv):
         }
         for k in ("prompt", "reward_model", "extra_info", "ingestion_harness"):
             info.pop(k, None)
-        return AgenticMemoryEnv(task=info, **cfg)
+        return cls(task=info, **cfg)
 
     def reset(self, task: dict | None = None, **_kwargs) -> tuple[dict, dict]:
         if self.mem0_service is not None:
